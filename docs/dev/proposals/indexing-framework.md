@@ -114,8 +114,8 @@ The headline departure from Shrike's persistence: **no index files**. Shrike per
 USearch HNSW graphs to disk (`index.usearch` + `index.meta.json` + `index.hashes.json`)
 next to a separate FTS5 sidecar (`shrike.db`) — four artifacts with independent failure
 modes, fsync'd by a debounced saver, none of them mutually transactional. Duffle persists
-**one SQLite file**; USearch lives entirely in memory over vectors whose durable home is
-a table.
+**one SQLite file**; the ANN structure is an *accelerator* behind a provider seam —
+in-memory USearch by default — over vectors whose durable home is a table.
 
 Schema sketch (per corpus, all names namespaced; DDL interpolation follows trifle's
 validated-`Namespace` rule so there is no injection surface):
@@ -138,8 +138,9 @@ vec(item INTEGER PRIMARY KEY,              -- monotonic; the USearch key
     v BLOB NOT NULL,                       -- f32 LE, post-normalization (canonical)
     UNIQUE(space, doc, source, ref))
 snapshot(space INTEGER, seq INTEGER,       -- OPTIONAL warm-boot accelerator: serialized
-         generation INTEGER, chunk BLOB,   --   USearch image, chunked under the 1 GB blob
-         PRIMARY KEY(space, seq))          --   cap; valid iff generation matches
+         generation INTEGER, chunk BLOB,   --   provider image (USearch's in v1), chunked
+         PRIMARY KEY(space, seq))          --   under the 1 GB blob cap; valid iff
+                                           --   generation matches
 
 -- derived text (the expensive tier: model outputs only)
 text(doc INTEGER, source TEXT, ref TEXT, txt TEXT NOT NULL,
@@ -216,7 +217,57 @@ exactly the mismatched spaces and loads the rest. Ruffle's state model was built
 `RuffleState::merge` reconciles fusion baselines across replicas, and its per-channel
 semantic tags refuse to blend a swapped model under a kept name.
 
-## In-memory USearch over persisted vectors
+## The vector accelerator: a provider seam
+
+The `vec` rows are the canonical vector store; whatever answers nearest-neighbour
+queries over them is an **accelerator** — tier-1, rebuildable, replaceable. Duffle
+defines that as a seam rather than a hard dependency, because the ground is moving under
+it: SQLite's experimental `vec1` branch appears to be growing an in-database HNSW index,
+and Shrike's own decision record already names "SQLite-co-located vectors" as the
+trigger for revisiting USearch. The seam is what makes that revisit a provider swap
+instead of a redesign.
+
+```rust
+trait VectorAccelerator: Send + Sync {
+    fn ensure(&self, space: SpaceId, dim: usize) -> Result<()>;
+    fn add(&self, space: SpaceId, items: &[(u64, &[f32])]) -> Result<()>;
+    fn remove(&self, space: SpaceId, items: &[u64]) -> Result<()>;
+    fn search(&self, space: SpaceId, queries: &[Vec<f32>], k: usize,
+              scope: Option<&ItemPredicate>) -> Result<Vec<Ranking>>;
+    fn persist(&self, mode: PersistMode) -> Result<()>;  // snapshot or no-op — provider's business
+    fn capabilities(&self) -> AcceleratorCaps;           // filtered_search, transactional_update, needs_warm_boot, …
+    fn identity(&self) -> String;                        // the accelerator stamp
+}
+```
+
+What stays **above** the seam, in duffle: max-sim-per-doc dedupe, over-fetch policy
+(driven by `capabilities`), activation calibration, scope-set resolution, and the
+`item → (doc, source, ref)` provenance map. What stays below: index structure, memory vs
+in-database residency, snapshot format. Two rules keep the seam honest:
+
+- **Provider identity is an accelerator stamp, never part of the space fingerprint.**
+  Swapping providers — or upgrading one incompatibly — drops the accelerator and
+  re-adds from rows: pure compute. It must never trigger a re-embed. The stamp lives
+  beside the snapshot generation, in the accelerator tier.
+- **IP over boundary-normalized unit vectors is the contract's only metric.** A provider
+  that can't do exact inner product doesn't qualify; nothing else about scoring may leak
+  below the seam.
+
+| Provider | Residency | Status |
+|----------|-----------|--------|
+| `usearch` (default cargo feature) | in-memory HNSW; snapshot table for warm boot | the v1 default |
+| brute-force scan | none — reads `vec` rows directly | built-in: tiny corpora, and the `building` window |
+| SQLite `vec1` | in-database (index pages live in the bag) | watch — experimental branch; qualify when it lands |
+| `sqlite-vec` | in-database, scan-based | qualifies at small scale only; no ANN today |
+
+An in-database provider changes the trade-offs, not the architecture: index updates join
+the batch transaction (the crash story gets even simpler), warm boot and the `snapshot`
+table retire — while the bag grows by the index pages and replication ships them
+(replicas skip the re-add in exchange for bytes). Both postures are legitimate; per-bag
+config with a per-space override picks one, and the drop-and-re-add rule makes changing
+your mind cheap.
+
+### The default provider: in-memory USearch
 
 Per space, one in-memory USearch index (`MetricKind::IP`, unit vectors enforced at the
 boundary — Shrike's `NormalizingEmbedder` wrap, with the audited `assume_normalized`
@@ -421,8 +472,10 @@ duffle/                    # workspace
 
 - Dependencies: `trifle`, `ruffle`, `usearch`, `rusqlite` (re-exported for `SqlFilter`
   binding, trifle's rule), `croaring` transitively. MSRV/edition aligned with trifle
-  (1.85 / 2024). Feature `tracing` off by default. `cargo-deny` + the `-D warnings`
-  lint bar, per the sibling projects.
+  (1.85 / 2024). Features: `usearch` **on by default** but a feature nonetheless — the
+  accelerator seam keeps it swappable, and a future in-database provider (SQLite `vec1`)
+  arrives as a sibling feature, not a fork; `tracing` off by default. `cargo-deny` + the
+  `-D warnings` lint bar, per the sibling projects.
 - License **MIT OR Apache-2.0**, matching trifle/ruffle. Shrike is AGPL-3.0: the
   extracted machinery must be relicensed by its copyright holder (single-author today,
   so a decision, not a negotiation — but it must be a conscious one, and third-party
@@ -473,6 +526,8 @@ Carried from the parents, restated as duffle's own floor:
 3. One transaction per drained batch; watermark advances last; replay is idempotent.
 4. A hard kill never costs a re-embed — vectors are durable the moment their batch
    commits; only accelerator state (HNSW graphs, snapshots) is ever rebuilt from rows.
+   Accelerators are replaceable providers behind the seam: swapping or upgrading one is
+   a drop-and-re-add, never a re-embed.
 5. Fingerprint is the single compatibility key, per artifact: space fingerprint gates
    vectors, extractor fingerprint gates derived text, trifle's stamps gate the lexical
    cache, and the same tags gate ruffle's fusion baselines.
@@ -519,3 +574,9 @@ keep their exact-equality pins.
 6. **Extraction inputs beyond media.** Purposes today consume media refs; a purpose
    consuming *segments* (e.g. summarization → embedding-only text) fits the same
    `(source, ref)` seam and `VectorOnly` destination. Seam, not v1 feature.
+7. **SQLite `vec1`.** Track the experimental branch. If an in-database HNSW lands, it
+   becomes a candidate accelerator provider; the qualification bar is the seam's
+   contract — exact IP over unit vectors, real ANN behaviour at ≥100k vectors, filtered
+   search (or tolerable over-fetch), and updates that can join the batch transaction.
+   Nothing waits on it; the seam is priced in, and adopting it retires the `snapshot`
+   table for the spaces that use it.
